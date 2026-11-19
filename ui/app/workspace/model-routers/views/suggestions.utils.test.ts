@@ -18,6 +18,15 @@ import {
 	runWindowDays,
 	stagedPhraseCount,
 	stillStaged,
+	exampleLists,
+	withExampleLists,
+	stagingRoom,
+	stagingReady,
+	combinedRefusal,
+	draftTestable,
+	stagingRefusal,
+	examplesTestSummary,
+	type StagedSuggestion,
 } from "./suggestions.utils";
 
 const bank: EditableKeywordConfig = {
@@ -65,13 +74,29 @@ describe("staging suggestions", () => {
 	});
 
 	test("forgets a staged suggestion whose phrases were removed from the list", () => {
-		const staged = [
-			{ id: "a", tier: "SIMPLE" as const, phrases: ["reset my password", "change my email"] },
-			{ id: "b", tier: "COMPLEX" as const, phrases: ["plan a migration"] },
+		const staged: StagedSuggestion[] = [
+			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password", "change my email"] },
+			{ id: "b", kind: "phrases", tier: "COMPLEX", phrases: ["plan a migration"] },
 		];
 		const keywords = addPhrases(bank, "SIMPLE", ["reset my password"]);
-		expect(stillStaged(staged, keywords)).toEqual([{ id: "a", tier: "SIMPLE", phrases: ["reset my password"] }]);
+		expect(stillStaged(staged, "phrases", keywords)).toEqual([
+			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password"] },
+		]);
 		expect(stagedPhraseCount(staged)).toBe(3);
+	});
+
+	// The draft holds a semantic router's phrase lists and a decision-model
+	// router's examples at once, and the same text can be in both. A staged
+	// entry is matched only against the lists it was staged into, so taking it
+	// back never removes the other kind's item.
+	test("a staged entry belongs only to the lists it was staged into", () => {
+		const staged: StagedSuggestion[] = [
+			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password"] },
+			{ id: "b", kind: "examples", tier: "SIMPLE", phrases: ["Where is my order"] },
+		];
+		const lists = addPhrases(bank, "SIMPLE", ["reset my password"]);
+		expect(stillStaged(staged, "phrases", lists)).toEqual([staged[0]]);
+		expect(stillStaged(staged, "examples", lists)).toEqual([staged[1]]);
 	});
 });
 
@@ -207,10 +232,102 @@ describe("staged additions", () => {
 	test("the staged phrases by tier, trimmed, blanks left out", () => {
 		expect(
 			stagedAdditions([
-				{ id: "s1", tier: "SIMPLE", phrases: ["a", " "] },
-				{ id: "s2", tier: "COMPLEX", phrases: [" c "] },
-				{ id: "s3", tier: "SIMPLE", phrases: ["b"] },
+				{ id: "s1", kind: "phrases", tier: "SIMPLE", phrases: ["a", " "] },
+				{ id: "s2", kind: "phrases", tier: "COMPLEX", phrases: [" c "] },
+				{ id: "s3", kind: "phrases", tier: "SIMPLE", phrases: ["b"] },
 			]),
 		).toEqual({ SIMPLE: ["a", "b"], COMPLEX: ["c"] });
+	});
+});
+describe("decision-router examples staging", () => {
+	const criteria = {
+		SIMPLE: { definition: "simple", signals: ["one lookup"], examples: ["Answer a direct question"] },
+		MEDIUM: { definition: "medium", signals: [], examples: [] },
+		COMPLEX: { definition: "complex", signals: [], examples: ["Design a system"] },
+	};
+
+	test("reads each tier's examples as its list and writes them back, leaving the rest", () => {
+		const lists = exampleLists(criteria);
+		expect(lists).toEqual({ simple_keywords: ["Answer a direct question"], medium_keywords: [], complex_keywords: ["Design a system"] });
+		const staged = addPhrases(lists, "MEDIUM", ["Solve a routine word problem"]);
+		const written = withExampleLists(criteria, staged);
+		expect(written.MEDIUM).toEqual({ definition: "medium", signals: [], examples: ["Solve a routine word problem"] });
+		expect(written.SIMPLE.signals).toEqual(["one lookup"]);
+		expect(criteria.MEDIUM.examples, "the criteria given are not modified").toEqual([]);
+	});
+
+	test("an example already in any tier is not staged again, whatever its case", () => {
+		expect(newPhrases(exampleLists(criteria), ["answer a DIRECT question", "Plan a migration"])).toEqual(["Plan a migration"]);
+	});
+
+	test("examples are bounded per tier; phrases share one bank-wide cap", () => {
+		const lists = { simple_keywords: ["a", "b"], medium_keywords: ["c"], complex_keywords: [] };
+		expect(stagingRoom("examples", lists, "SIMPLE", 750, 3)).toBe(1);
+		expect(stagingRoom("examples", lists, "COMPLEX", 750, 3)).toBe(3);
+		expect(stagingRoom("examples", { ...lists, simple_keywords: ["a", "b", "c", "d"] }, "SIMPLE", 750, 3)).toBe(0);
+		expect(stagingRoom("phrases", lists, "COMPLEX", 5, 3)).toBe(2);
+	});
+
+	// Staging says why it added nothing, from what it was given: items all
+	// listed already are a duplicate whatever room is left, and only new items
+	// with no room in their tier are refused for room.
+	test("staging that added nothing is a duplicate before it is at cap", () => {
+		expect(stagingRefusal(0, 0)).toBe("duplicate");
+		expect(stagingRefusal(0, 5)).toBe("duplicate");
+		expect(stagingRefusal(2, 0)).toBe("atCap");
+		expect(stagingRefusal(2, 1)).toBeNull();
+	});
+
+	// The gateway tests what is staged against the saved router: examples only
+	// while it is saved as a decision-model router, phrases only while it is
+	// not. A classifier switched in the draft is tested once it is saved.
+	test("a draft is testable only while its kind matches the saved classifier", () => {
+		expect(draftTestable("examples", "decision")).toBe(true);
+		expect(draftTestable("phrases", "semantic")).toBe(true);
+		expect(draftTestable("examples", "semantic")).toBe(false);
+		expect(draftTestable("phrases", "decision")).toBe(false);
+	});
+
+	// Several groups that staged nothing are reported at cap when any of them
+	// was refused for room, and as already listed only when all were.
+	test("refusals of several groups are at cap when any was refused for room", () => {
+		expect(combinedRefusal(["duplicate", "duplicate"])).toBe("duplicate");
+		expect(combinedRefusal(["duplicate", "atCap"])).toBe("atCap");
+		expect(combinedRefusal([])).toBe("duplicate");
+	});
+
+	// A decision tier's examples are saved as one list that replaces the
+	// shipped one, so examples are staged only once the shipped defaults have
+	// filled the draft: staged into before that, the save would drop them.
+	test("examples are staged only once the shipped defaults are in the draft", () => {
+		const defaults = { criteria };
+		const editedDefinitionOnly = {
+			SIMPLE: { definition: "our own", signals: [], examples: [] },
+			MEDIUM: { definition: "", signals: [], examples: [] },
+			COMPLEX: { definition: "", signals: [], examples: [] },
+		};
+		const empty = { ...editedDefinitionOnly, SIMPLE: { definition: "", signals: [], examples: [] } };
+		expect(stagingReady("phrases", undefined, undefined)).toBe(true);
+		expect(stagingReady("examples", editedDefinitionOnly, undefined)).toBe(false);
+		expect(stagingReady("examples", undefined, defaults)).toBe(false);
+		expect(stagingReady("examples", empty, defaults)).toBe(false);
+		expect(stagingReady("examples", criteria, defaults)).toBe(true);
+	});
+
+	test("an examples test reports what changed, and what moved to the examples' tier", () => {
+		const request = (tier: string, changed: boolean, to: string) => ({
+			log_id: tier + to,
+			text: "x",
+			current: { tier },
+			with_examples: { tier: to },
+			changed,
+		});
+		expect(
+			examplesTestSummary(
+				{ requests: [request("MEDIUM", true, "SIMPLE"), request("COMPLEX", true, "MEDIUM"), request("MEDIUM", false, "MEDIUM")] },
+				"SIMPLE",
+			),
+		).toEqual({ asked: 3, changed: 2, toTier: 1 });
+		expect(examplesTestSummary({ requests: [] }, "SIMPLE")).toEqual({ asked: 0, changed: 0, toTier: 0 });
 	});
 });

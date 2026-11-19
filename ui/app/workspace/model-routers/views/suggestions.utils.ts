@@ -3,8 +3,10 @@ import {
 	SUGGESTION_RUN_WINDOW_DAYS,
 	SUGGESTION_RUN_WINDOWS,
 	UNMATCHED_TIER,
+	type DecisionGuidanceDefaults,
 	type DecisionTier,
 	type EditableKeywordConfig,
+	type ExampleTest,
 	type KeywordListKey,
 	type Suggestion,
 	type SuggestionCategory,
@@ -12,6 +14,7 @@ import {
 	type SuggestionRunEstimate,
 	type SuggestionRunWindow,
 } from "@/lib/types/modelRouters";
+import { isDecisionGuidanceEmpty } from "./classifierFormSchema";
 
 // Staging is how a suggestion reaches the phrase bank: its phrases are added to
 // the draft lists, where they can be edited or taken back, and the page's Save
@@ -20,6 +23,9 @@ import {
 
 export interface StagedSuggestion {
 	id: string;
+	// The lists it was staged into: the draft holds a router's phrase lists and
+	// its decision examples at once, and the same text can be in both.
+	kind: SuggestionKind;
 	tier: DecisionTier;
 	// The phrases as they now stand in the draft, edits included.
 	phrases: string[];
@@ -76,16 +82,118 @@ export function replacePhrase(keywords: EditableKeywordConfig, tier: DecisionTie
 	return { ...keywords, [key]: keywords[key].map((phrase) => (phrase === from ? to : phrase)) };
 }
 
+// A decision-model router's suggestions are examples for its decision
+// guidance. Staging edits them through the same helpers as phrases, with each
+// tier's examples standing in for that tier's phrase list: exampleLists reads
+// them that way and withExampleLists writes them back.
+export type SuggestionKind = "phrases" | "examples";
+
+type TierCriteria = Record<DecisionTier, { definition: string; signals: string[]; examples: string[] }>;
+
+export function exampleLists(criteria: TierCriteria): EditableKeywordConfig {
+	return {
+		simple_keywords: criteria.SIMPLE.examples,
+		medium_keywords: criteria.MEDIUM.examples,
+		complex_keywords: criteria.COMPLEX.examples,
+	};
+}
+
+export function withExampleLists<T extends TierCriteria>(criteria: T, lists: EditableKeywordConfig): T {
+	return {
+		...criteria,
+		SIMPLE: { ...criteria.SIMPLE, examples: lists.simple_keywords },
+		MEDIUM: { ...criteria.MEDIUM, examples: lists.medium_keywords },
+		COMPLEX: { ...criteria.COMPLEX, examples: lists.complex_keywords },
+	};
+}
+
+// stagingReady reports whether staging can add to the draft now. A decision
+// tier's examples save as one list that replaces the shipped one, so examples
+// wait for the shipped defaults to fill the draft: staged into before that, a
+// save would send the staged examples alone and drop the shipped ones.
+export function stagingReady(
+	kind: SuggestionKind,
+	criteria: TierCriteria | undefined,
+	defaults: DecisionGuidanceDefaults | undefined,
+): boolean {
+	if (kind === "phrases") return true;
+	return defaults !== undefined && criteria !== undefined && !isDecisionGuidanceEmpty({ criteria });
+}
+
+// draftTestable says whether what is staged can be tested now. The gateway
+// tests against the saved router: examples only while it is saved as a
+// decision-model router, phrases only while it is not, so a classifier
+// switched in the draft is tested once the switch is saved.
+export function draftTestable(kind: SuggestionKind, savedClassifier: string | undefined): boolean {
+	return (kind === "examples") === (savedClassifier === "decision");
+}
+
+export type StagingRefusal = "atCap" | "duplicate";
+
+// StageResult is what staging one suggestion did: how many items it added,
+// and why it added none.
+export type StageResult = { added: number; refusal: StagingRefusal | null };
+
+// stagingRefusal says why staging a suggestion added nothing, from the items
+// it would have added that were not listed yet (fresh) and the room its tier
+// had: "duplicate" when there were none, whatever room is left, "atCap" when
+// there was no room for them, and null when something was added.
+export function stagingRefusal(fresh: number, room: number): StagingRefusal | null {
+	if (fresh === 0) return "duplicate";
+	if (room <= 0) return "atCap";
+	return null;
+}
+
+// combinedRefusal is what several groups that staged nothing are reported as:
+// at cap when any was refused for room, otherwise already listed.
+export function combinedRefusal(refusals: StagingRefusal[]): StagingRefusal {
+	return refusals.includes("atCap") ? "atCap" : "duplicate";
+}
+
+// stagingRoom is how many more items a tier's list can take: phrases share
+// one bank-wide cap, while each decision tier holds its own count of examples.
+export function stagingRoom(
+	kind: SuggestionKind,
+	lists: EditableKeywordConfig,
+	tier: DecisionTier,
+	phraseCap: number,
+	examplesPerTier: number,
+): number {
+	if (kind === "examples") return Math.max(0, examplesPerTier - lists[TIER_LIST_KEYS[tier]].length);
+	const total = lists.simple_keywords.length + lists.medium_keywords.length + lists.complex_keywords.length;
+	return Math.max(0, phraseCap - total);
+}
+
+// examplesTestSummary is how an examples test turned out: how many requests
+// were asked about, how many changed tier, and how many moved to the tier the
+// examples were written for.
+export function examplesTestSummary(
+	test: Pick<ExampleTest, "requests">,
+	tier: DecisionTier,
+): { asked: number; changed: number; toTier: number } {
+	let changed = 0;
+	let toTier = 0;
+	for (const request of test.requests) {
+		if (!request.changed) continue;
+		changed++;
+		if (request.with_examples.tier === tier) toTier++;
+	}
+	return { asked: test.requests.length, changed, toTier };
+}
+
 // stagedPhraseCount is how many phrases staging has added to the draft.
 export function stagedPhraseCount(staged: StagedSuggestion[]): number {
 	return staged.reduce((sum, entry) => sum + entry.phrases.length, 0);
 }
 
-// stillStaged drops staged entries whose phrases are no longer in the draft,
-// which happens when a phrase is removed from the list on the configuration
-// tab: the suggestion is then no longer being accepted.
-export function stillStaged(staged: StagedSuggestion[], keywords: EditableKeywordConfig): StagedSuggestion[] {
+// stillStaged is the entries staged into lists of this kind whose phrases are
+// still in them. One whose phrases were all removed from the list on the
+// configuration tab is dropped: the suggestion is no longer being accepted.
+// Entries of the other kind are left out, so nothing done with these lists
+// touches an item of that kind with the same text.
+export function stillStaged(staged: StagedSuggestion[], kind: SuggestionKind, keywords: EditableKeywordConfig): StagedSuggestion[] {
 	return staged
+		.filter((entry) => entry.kind === kind)
 		.map((entry) => {
 			const list = new Set(keywords[TIER_LIST_KEYS[entry.tier]]);
 			return { ...entry, phrases: entry.phrases.filter((phrase) => list.has(phrase)) };

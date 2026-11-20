@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { EditableKeywordConfig, Suggestion, SuggestionRun } from "@/lib/types/modelRouters";
+import { type AnalyzerFormValues, DEFAULT_FORM_VALUES, toAnalyzerPayload } from "./classifierFormSchema";
 import {
 	addPhrases,
 	availableWindows,
@@ -19,10 +20,15 @@ import {
 	stagedPhraseCount,
 	stillStaged,
 	exampleLists,
-	withExampleLists,
+	withCriteriaLists,
+	criteriaLists,
+	isSignal,
+	stagingListFor,
+	refusalMessage,
+	dragRows,
+	savedStagingLists,
 	stagingRoom,
 	stagingReady,
-	combinedRefusal,
 	draftTestable,
 	stagingRefusal,
 	examplesTestSummary,
@@ -74,29 +80,55 @@ describe("staging suggestions", () => {
 	});
 
 	test("forgets a staged suggestion whose phrases were removed from the list", () => {
-		const staged: StagedSuggestion[] = [
-			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password", "change my email"] },
-			{ id: "b", kind: "phrases", tier: "COMPLEX", phrases: ["plan a migration"] },
+		const staged = [
+			{ id: "a", tier: "SIMPLE" as const, list: "phrases" as const, phrases: ["reset my password", "change my email"] },
+			{ id: "b", tier: "COMPLEX" as const, list: "phrases" as const, phrases: ["plan a migration"] },
 		];
 		const keywords = addPhrases(bank, "SIMPLE", ["reset my password"]);
-		expect(stillStaged(staged, "phrases", keywords)).toEqual([
-			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password"] },
-		]);
+		expect(stillStaged(staged, () => keywords)).toEqual([{ id: "a", tier: "SIMPLE", list: "phrases", phrases: ["reset my password"] }]);
 		expect(stagedPhraseCount(staged)).toBe(3);
 	});
 
-	// The draft holds a semantic router's phrase lists and a decision-model
-	// router's examples at once, and the same text can be in both. A staged
-	// entry is matched only against the lists it was staged into, so taking it
-	// back never removes the other kind's item.
-	test("a staged entry belongs only to the lists it was staged into", () => {
-		const staged: StagedSuggestion[] = [
-			{ id: "a", kind: "phrases", tier: "SIMPLE", phrases: ["reset my password"] },
-			{ id: "b", kind: "examples", tier: "SIMPLE", phrases: ["Where is my order"] },
+	// A staged entry stands for an item the save will store, so it counts
+	// (shown as staged, marked accepted once saved) exactly while the save
+	// sends its list: the phrase lists always, a decision router's examples
+	// and signals while the decision block is in use, as the classifier or as
+	// the semantic classifier's fallback. Staged on a decision router, then
+	// saved after a switch, an example or signal is accepted when the save
+	// still stores it and not when it does not.
+	test("a staged entry counts exactly while the save stores its list", () => {
+		const phrase: StagedSuggestion = { id: "p", tier: "SIMPLE", list: "phrases", phrases: ["reset my password"] };
+		const example: StagedSuggestion = { id: "e", tier: "SIMPLE", list: "examples", phrases: ["Answer a direct question"] };
+		const signal: StagedSuggestion = { id: "s", tier: "SIMPLE", list: "signals", phrases: ["Recall one stored fact"] };
+		const criteria = {
+			...DEFAULT_FORM_VALUES.decision.criteria,
+			SIMPLE: { definition: "One short answer.", examples: ["Answer a direct question"], signals: ["Recall one stored fact"] },
+		};
+		const cases: Array<[AnalyzerFormValues["classifier"], AnalyzerFormValues["semantic"]["fallback"]]> = [
+			["decision", "none"],
+			["semantic", "decision"],
+			["semantic", "none"],
+			["semantic", "llm"],
 		];
-		const lists = addPhrases(bank, "SIMPLE", ["reset my password"]);
-		expect(stillStaged(staged, "phrases", lists)).toEqual([staged[0]]);
-		expect(stillStaged(staged, "examples", lists)).toEqual([staged[1]]);
+		for (const [classifier, fallback] of cases) {
+			const values: AnalyzerFormValues = {
+				...DEFAULT_FORM_VALUES,
+				classifier,
+				semantic: { ...DEFAULT_FORM_VALUES.semantic, fallback },
+				keywords: addPhrases(bank, "SIMPLE", ["reset my password"]),
+				decision: { ...DEFAULT_FORM_VALUES.decision, criteria },
+			};
+			const saved = savedStagingLists(values);
+			const active = stillStaged([phrase, example, signal], (list) =>
+				!saved.includes(list) ? undefined : list === "phrases" ? values.keywords : criteriaLists(values.decision.criteria, list),
+			).map((entry) => entry.id);
+			const payload = toAnalyzerPayload(values);
+			const stored = payload.decision?.criteria?.SIMPLE;
+			const name = `${classifier}, fallback ${fallback}`;
+			expect(active.includes("p"), name).toBe(payload.keywords.simple_keywords.includes("reset my password"));
+			expect(active.includes("e"), name).toBe(stored?.examples?.includes("Answer a direct question") ?? false);
+			expect(active.includes("s"), name).toBe(stored?.signals?.includes("Recall one stored fact") ?? false);
+		}
 	});
 });
 
@@ -112,7 +144,7 @@ describe("filtering suggestions", () => {
 		expect(filterSuggestions(list, { query: "REFUND", category: "all" }, new Set()).map((s) => s.id)).toEqual(["a"]);
 		expect(filterSuggestions(list, { query: "", category: "weak" }, new Set(["c"])).map((s) => s.id)).toEqual(["a"]);
 		expect(filterSuggestions(list, { query: "", category: "template" }, new Set()).map((s) => s.id)).toEqual(["d"]);
-		expect(categoryCounts(list, new Set(["c"]))).toEqual({ all: 3, uncovered: 1, weak: 1, misrouted: 0, mixed: 0, template: 1 });
+		expect(categoryCounts(list, new Set(["c"]))).toEqual({ all: 3, uncovered: 1, weak: 1, misrouted: 0, mixed: 0, template: 1, signal: 0 });
 	});
 });
 
@@ -190,6 +222,12 @@ describe("runs", () => {
 		expect(runProgress(run({ status: "running", stage: "reading" }))).toBeCloseTo(0.05);
 		expect(runProgress(run({ status: "running", stage: "suggesting", clusters_asked: 10, clusters_done: 5 }))).toBeCloseTo(0.6);
 		expect(runProgress(run({ status: "running", stage: "suggesting", clusters_asked: 0, clusters_done: 0 }))).toBeCloseTo(0.3);
+		expect(runProgress(run({ status: "running", stage: "signals" }))).toBeGreaterThan(
+			runProgress(run({ status: "running", stage: "suggesting", clusters_asked: 10, clusters_done: 10 })),
+		);
+		expect(runProgress(run({ status: "running", stage: "signals" }))).toBeLessThan(
+			runProgress(run({ status: "running", stage: "saving" })),
+		);
 		expect(runProgress(run({ status: "running", stage: "saving" }))).toBeCloseTo(0.95);
 	});
 
@@ -232,9 +270,9 @@ describe("staged additions", () => {
 	test("the staged phrases by tier, trimmed, blanks left out", () => {
 		expect(
 			stagedAdditions([
-				{ id: "s1", kind: "phrases", tier: "SIMPLE", phrases: ["a", " "] },
-				{ id: "s2", kind: "phrases", tier: "COMPLEX", phrases: [" c "] },
-				{ id: "s3", kind: "phrases", tier: "SIMPLE", phrases: ["b"] },
+				{ id: "s1", tier: "SIMPLE", list: "phrases", phrases: ["a", " "] },
+				{ id: "s2", tier: "COMPLEX", list: "phrases", phrases: [" c "] },
+				{ id: "s3", tier: "SIMPLE", list: "phrases", phrases: ["b"] },
 			]),
 		).toEqual({ SIMPLE: ["a", "b"], COMPLEX: ["c"] });
 	});
@@ -250,10 +288,73 @@ describe("decision-router examples staging", () => {
 		const lists = exampleLists(criteria);
 		expect(lists).toEqual({ simple_keywords: ["Answer a direct question"], medium_keywords: [], complex_keywords: ["Design a system"] });
 		const staged = addPhrases(lists, "MEDIUM", ["Solve a routine word problem"]);
-		const written = withExampleLists(criteria, staged);
+		const written = withCriteriaLists(criteria, "examples", staged);
 		expect(written.MEDIUM).toEqual({ definition: "medium", signals: [], examples: ["Solve a routine word problem"] });
 		expect(written.SIMPLE.signals).toEqual(["one lookup"]);
 		expect(criteria.MEDIUM.examples, "the criteria given are not modified").toEqual([]);
+	});
+
+	test("signals are read and written the same way, as their own lists", () => {
+		const lists = criteriaLists(criteria, "signals");
+		expect(lists).toEqual({ simple_keywords: ["one lookup"], medium_keywords: [], complex_keywords: [] });
+		const written = withCriteriaLists(criteria, "signals", addPhrases(lists, "MEDIUM", ["Weigh a few dependent steps"]));
+		expect(written.MEDIUM).toEqual({ definition: "medium", signals: ["Weigh a few dependent steps"], examples: [] });
+		expect(written.SIMPLE.examples).toEqual(["Answer a direct question"]);
+		expect(newPhrases(lists, ["ONE lookup", "Recall one fact"]), "a signal is compared with the signals only").toEqual(["Recall one fact"]);
+	});
+
+	test("a signal suggestion is staged into the signals; a decision group into the examples; a semantic one into the phrases", () => {
+		expect(isSignal({ category: "signal" })).toBe(true);
+		expect(isSignal({ category: "misrouted" })).toBe(false);
+		expect(stagingListFor("examples", { category: "signal" })).toBe("signals");
+		expect(stagingListFor("examples", { category: "mixed" })).toBe("examples");
+		expect(stagingListFor("phrases", { category: "weak" })).toBe("phrases");
+		// A signal belongs only in a decision-model router's signal lists: with
+		// the draft on another classifier it has no list to go to.
+		expect(stagingListFor("phrases", { category: "signal" })).toBeNull();
+	});
+
+	// The toast for groups that staged nothing names the list they were meant
+	// for: a signal refused for room or as listed says so, not the examples.
+	test("a refusal is reported for the list it was staged into", () => {
+		expect(refusalMessage("examples", [{ refusal: "atCap", list: "signals" }])).toBe("atCapSignals");
+		expect(refusalMessage("examples", [{ refusal: "duplicate", list: "signals" }])).toBe("alreadyInSignals");
+		expect(refusalMessage("examples", [{ refusal: "atCap", list: "examples" }])).toBe("atCapExamples");
+		expect(refusalMessage("examples", [{ refusal: "duplicate", list: "examples" }])).toBe("alreadyInExamples");
+		expect(refusalMessage("phrases", [{ refusal: "atCap", list: "phrases" }])).toBe("atCap");
+		expect(refusalMessage("phrases", [{ refusal: "duplicate", list: "phrases" }])).toBe("alreadyInBank");
+		expect(
+			refusalMessage("examples", [
+				{ refusal: "duplicate", list: "examples" },
+				{ refusal: "atCap", list: "signals" },
+			]),
+		).toBe("atCapSignals");
+		expect(refusalMessage("phrases", [{ refusal: "needsDecision", list: null }])).toBe("signalsNeedDecision");
+		expect(refusalMessage("examples", [])).toBe("alreadyInExamples");
+	});
+
+	// A drag carries the selection it starts on, but never a signal: a signal
+	// is written for its own tier, so it has no tier to be dropped on.
+	test("a drag carries the selected examples and none of the selected signals", () => {
+		type Row = { id: string; category: "misrouted" | "uncovered" | "signal" };
+		const example: Row = { id: "e", category: "misrouted" };
+		const other: Row = { id: "o", category: "uncovered" };
+		const signal: Row = { id: "s", category: "signal" };
+		expect(dragRows(example, new Set(["e", "s", "o"]), [example, signal, other]).map((row) => row.id)).toEqual(["e", "o"]);
+		expect(dragRows(example, new Set(["s"]), [signal]).map((row) => row.id)).toEqual(["e"]);
+	});
+
+	test("a staged signal follows the signal lists, a staged example the example lists", () => {
+		const staged = [
+			{ id: "e", tier: "SIMPLE" as const, list: "examples" as const, phrases: ["Answer a direct question"] },
+			{ id: "s", tier: "SIMPLE" as const, list: "signals" as const, phrases: ["one lookup", "gone"] },
+		];
+		const listsOf = (list: "phrases" | "examples" | "signals") => criteriaLists(criteria, list === "signals" ? "signals" : "examples");
+		expect(stillStaged(staged, listsOf)).toEqual([staged[0], { ...staged[1], phrases: ["one lookup"] }]);
+		expect(
+			stillStaged(staged, () => undefined),
+			"lists not known yet keep nothing staged",
+		).toEqual([]);
 	});
 
 	test("an example already in any tier is not staged again, whatever its case", () => {
@@ -266,6 +367,7 @@ describe("decision-router examples staging", () => {
 		expect(stagingRoom("examples", lists, "COMPLEX", 750, 3)).toBe(3);
 		expect(stagingRoom("examples", { ...lists, simple_keywords: ["a", "b", "c", "d"] }, "SIMPLE", 750, 3)).toBe(0);
 		expect(stagingRoom("phrases", lists, "COMPLEX", 5, 3)).toBe(2);
+		expect(stagingRoom("signals", lists, "MEDIUM", 750, 30), "signals take their own per-tier bound").toBe(29);
 	});
 
 	// Staging says why it added nothing, from what it was given: items all
@@ -286,14 +388,6 @@ describe("decision-router examples staging", () => {
 		expect(draftTestable("phrases", "semantic")).toBe(true);
 		expect(draftTestable("examples", "semantic")).toBe(false);
 		expect(draftTestable("phrases", "decision")).toBe(false);
-	});
-
-	// Several groups that staged nothing are reported at cap when any of them
-	// was refused for room, and as already listed only when all were.
-	test("refusals of several groups are at cap when any was refused for room", () => {
-		expect(combinedRefusal(["duplicate", "duplicate"])).toBe("duplicate");
-		expect(combinedRefusal(["duplicate", "atCap"])).toBe("atCap");
-		expect(combinedRefusal([])).toBe("duplicate");
 	});
 
 	// A decision tier's examples are saved as one list that replaces the

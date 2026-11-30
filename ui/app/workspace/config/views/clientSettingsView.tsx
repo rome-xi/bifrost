@@ -203,6 +203,8 @@ export default function ClientSettingsView() {
 
 		let coreConfigSaved = false;
 		let largePayloadSaved = false;
+		// Turning large payload optimization on or off applies at the next restart; its sizes apply at once.
+		const largePayloadToggled = localLargePayloadConfig.enabled !== (serverLargePayloadConfig ?? DefaultLargePayloadConfig).enabled;
 
 		// Save core config if changed
 		if (hasCoreConfigChanges) {
@@ -250,7 +252,7 @@ export default function ClientSettingsView() {
 		}
 
 		if (coreConfigSaved || largePayloadSaved) {
-			if (largePayloadSaved) {
+			if (largePayloadSaved && largePayloadToggled) {
 				toast.success(t("clientSettings.toastSavedWithRestart"));
 			} else {
 				toast.success(t("clientSettings.toastSaved"));
@@ -265,6 +267,7 @@ export default function ClientSettingsView() {
 		localConfig,
 		localLargePayloadConfig,
 		openAPIURL,
+		serverLargePayloadConfig,
 		t,
 		updateCoreConfig,
 		updateLargePayloadConfig,

@@ -56,17 +56,27 @@ For team deployments, create separate Open WebUI connections (or use different A
 
 ## Per-User Attribution with OAuth/SSO
 
-If Open WebUI uses OAuth/SSO and you want Bifrost to attribute requests to the signed-in user, configure Open WebUI to request an access token with the audience that Bifrost trusts. This usually means adding a delegated scope for that audience to Open WebUI's OAuth scopes.
+If Open WebUI signs users in through OAuth/SSO, Bifrost can attribute every request to the signed-in user, even though the Bifrost connection is configured once for everyone. Open WebUI forwards each user's own SSO access token to Bifrost, and Bifrost's [enterprise OIDC/SSO](/enterprise/user-provisioning) validates it and maps the request to that user. You do not need a separate virtual key per user.
 
-The bearer token forwarded by Open WebUI should be issued for the audience configured in Bifrost. Some identity providers issue tokens for a default service unless you explicitly request the delegated scope for the audience Bifrost expects.
+This needs two settings in Open WebUI: the connection must forward the user's token, and that token must be issued for the audience Bifrost trusts.
 
-### Configure the OAuth Scope
+### 1. Forward the User's Token
+
+1. Go to **⚙️ Admin Settings** → **Connections** → **OpenAI** and edit the Bifrost connection.
+2. Set **Auth** to **OAuth** instead of **Bearer**, and leave the API key empty.
+3. Click **Save**.
+
+With **OAuth**, Open WebUI sends the access token from the user's SSO sign-in as `Authorization: Bearer <token>` on every request to Bifrost. With **Bearer**, every request carries the same static key, and Bifrost cannot tell users apart.
+
+### 2. Request a Token for Bifrost's Audience
+
+Many identity providers issue access tokens for a default audience (for example `account` in Keycloak) unless the client explicitly requests a scope for another one. Bifrost rejects a token whose audience it does not trust with `401`.
 
 1. In your OAuth/OIDC provider, create or configure the audience for the Open WebUI-to-Bifrost integration.
 2. Define or identify the delegated user scope for that audience in your identity provider.
 3. Add that audience scope to Open WebUI's `OAUTH_SCOPES` environment variable alongside the normal identity scopes, such as `openid`, `profile`, `email`, and `offline_access` when supported.
-4. Ensure Bifrost's [enterprise OIDC/SSO](/enterprise/user-provisioning) configuration trusts the same issuer and audience.
-5. Restart Open WebUI and sign in again so Open WebUI obtains a fresh token.
+4. Ensure Bifrost's OIDC/SSO configuration trusts the same issuer and audience.
+5. Restart Open WebUI and have users sign out and sign in again so Open WebUI obtains a fresh token.
 
 Example:
 
@@ -74,7 +84,20 @@ Example:
 OAUTH_SCOPES="openid profile email offline_access <your-audience-scope>"
 ```
 
-After this, the bearer token that Open WebUI forwards to Bifrost should contain the expected issuer, audience, and user claims for attribution. The exact audience scope format depends on your identity provider.
+The exact audience scope format depends on your identity provider.
+
+### 3. Give Users Access in Bifrost
+
+On a user's first request, Bifrost creates the user from the token's claims. The user then needs:
+
+- **A role:** a role mapping in Bifrost's OIDC/SSO configuration that matches the user's claims (for example their group or email). Without one, Bifrost rejects the request with `403` ("no application role or group mapping is assigned to this user").
+- **Model access:** an access profile that allows the models selected in Open WebUI. Without one, Bifrost rejects the request with `401` ("access not found").
+
+After this, each Open WebUI user appears in Bifrost as their own user, with their own logs, usage, budgets, and rate limits.
+
+<Note>
+Only users who signed in to Open WebUI through SSO have a token to forward. Requests from local Open WebUI accounts reach Bifrost without an `Authorization` header and are rejected when Bifrost enforces authentication on inference.
+</Note>
 
 ## Model Selection
 

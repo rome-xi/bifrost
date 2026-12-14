@@ -3585,7 +3585,6 @@ func TestMigrationBackfillDefaultComplexityExemplars(t *testing.T) {
 			ComplexKeywords: []string{"custom complex"},
 		}
 		config.ConfigHashes = ComplexityAnalyzerConfigHashes{
-			TierBoundaries:   "tier-hash",
 			SimpleKeywords:   "simple-hash",
 			MediumKeywords:   "medium-hash",
 			ComplexKeywords:  "complex-hash",

@@ -3527,7 +3527,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Initialize high-performance configuration store with dedicated database
 	s.Config, err = lib.LoadConfig(ctx, configDir)
 	if err != nil {
-		return fmt.Errorf("failed to load config %v", err)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 	// The base path is resolved once, before any handler is built.
 	if err := s.ApplyBasePath(); err != nil {

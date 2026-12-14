@@ -4,9 +4,15 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.53
+**Latest Version:** 2.1.54
 
 ## Changelog
+
+### Upcoming
+
+- Added `bifrost.client.mcpLastUserCredential` (`client.mcp_last_user_credential`): by default, keep refreshing a per-user OAuth MCP server's tool list with the most recent caller's sign-in while its admin credential needs re-authorization.
+- Added `bifrost.mcp.clientConfigs[].lastUserCredential` (`last_user_credential`): `inherit`, `enabled` or `disabled` per server. The chart refuses `enabled` on an `authType` other than `per_user_oauth`.
+- Added `bifrost.mcp.clientConfigs[].description` (`description`): a one-line summary of the server, shown to models in the code mode catalogue.
 
 ### 2.1.53
 

@@ -70,6 +70,7 @@ func TestAzure(t *testing.T) {
 			MultipleToolCallsStreaming:   true,
 			End2EndToolCalling:           true,
 			AutomaticFunctionCall:        true,
+			CountTokens:                  true,
 			ImageURL:                     true,
 			ImageBase64:                  true,
 			MultipleImages:               true,
@@ -1004,4 +1005,75 @@ func TestAzureOnYourDataKeepsCitationContext(t *testing.T) {
 			t.Errorf("delta.context seen %d times, want Azure's citation context once; chunks:\n%s", len(contexts), strings.Join(chunks, "\n"))
 		}
 	})
+}
+
+// TestAzureCountTokensRoutesByModelFamily pins CountTokens: OpenAI deployments go to
+// /openai/v1/responses/input_tokens and Claude deployments to /anthropic/v1/messages/count_tokens,
+// each with Azure's own auth (api-key, or Bearer when a token is on the context).
+func TestAzureCountTokensRoutesByModelFamily(t *testing.T) {
+	cases := []struct {
+		name, model, wantPath, keyHeader, reply string
+		wantInput                               int
+	}{
+		{"openai", "gpt-4o", "/openai/v1/responses/input_tokens", "api-key", `{"object":"response.input_tokens","input_tokens":11}`, 11},
+		{"anthropic", "claude-sonnet-4-5", "/anthropic/v1/messages/count_tokens", "x-api-key", `{"input_tokens":13}`, 13},
+	}
+	for _, tc := range cases {
+		for authName, token := range map[string]string{"api-key": "", "bearer": "entra-token"} {
+			t.Run(tc.name+"/"+authName, func(t *testing.T) {
+				type capturedRequest struct {
+					path, apiKey, auth, version string
+					body                        []byte
+				}
+				captured := make(chan capturedRequest, 1)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					captured <- capturedRequest{path: r.URL.Path, apiKey: r.Header.Get(tc.keyHeader), auth: r.Header.Get("Authorization"), version: r.Header.Get("anthropic-version"), body: body}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.reply)
+				}))
+				defer server.Close()
+
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if token != "" {
+					ctx.SetValue(azure.AzureAuthorizationTokenKey, token)
+				}
+				req := &schemas.BifrostResponsesRequest{
+					Provider: schemas.Azure,
+					Model:    tc.model,
+					Input: []schemas.ResponsesMessage{{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+					}},
+				}
+				resp, bifrostErr := newAzureDecisionProvider(t).CountTokens(ctx, newAzureDecisionKey(server.URL), req)
+				if bifrostErr != nil {
+					t.Fatalf("CountTokens: %+v", bifrostErr.Error)
+				}
+				sent := <-captured
+				if sent.path != tc.wantPath {
+					t.Errorf("path = %s, want %s", sent.path, tc.wantPath)
+				}
+				if token == "" && (sent.apiKey != "test-key" || sent.auth != "") {
+					t.Errorf("auth = %s %q, Authorization %q, want %s test-key only", tc.keyHeader, sent.apiKey, sent.auth, tc.keyHeader)
+				}
+				if token != "" && (sent.auth != "Bearer "+token || sent.apiKey != "") {
+					t.Errorf("auth = %s %q, Authorization %q, want Bearer %s only", tc.keyHeader, sent.apiKey, sent.auth, token)
+				}
+				if tc.name == "anthropic" && sent.version == "" {
+					t.Errorf("anthropic-version header missing")
+				}
+				var body map[string]any
+				if err := json.Unmarshal(sent.body, &body); err != nil {
+					t.Fatalf("body is not JSON: %s", sent.body)
+				}
+				if _, ok := body["max_tokens"]; ok {
+					t.Errorf("body carries max_tokens: %s", sent.body)
+				}
+				if resp.InputTokens != tc.wantInput {
+					t.Errorf("input_tokens = %d, want %d", resp.InputTokens, tc.wantInput)
+				}
+			})
+		}
+	}
 }

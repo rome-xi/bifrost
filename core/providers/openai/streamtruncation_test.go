@@ -1178,6 +1178,66 @@ func TestResponsesStreamTruncatedBeforeCompleted(t *testing.T) {
 	assertTruncationError(t, chunks[len(chunks)-1].BifrostError)
 }
 
+// A background stream's run goes on when the stream breaks. The error that ends the stream reports the
+// run, so job accounting bills the whole run once instead of the partial usage the stream saw. A stream
+// that is not a background run, or whose run nothing settles, keeps the old error.
+func TestResponsesStreamBackgroundRunSurvivesTruncation(t *testing.T) {
+	server := truncatingSSEServer(t, "event: response.created\n"+
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_bg","object":"response","created_at":1,"status":"queued","background":true,"model":"repro-model","output":[]}}`+"\n\n"+
+		"event: response.output_text.delta\n"+
+		`data: {"type":"response.output_text.delta","sequence_number":1,"delta":"partial"}`+"\n\n")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	request := func(background bool) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "repro-model",
+			Input: []schemas.ResponsesMessage{{
+				Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+			Params: &schemas.ResponsesParameters{Background: schemas.Ptr(background)},
+		}
+	}
+	lastError := func(background, settles bool) *schemas.BifrostError {
+		ctx := newStreamTestContext()
+		if settles {
+			ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+		}
+		stream, bifrostErr := provider.ResponsesStream(ctx, passthroughPostHook, nil, testKey(), request(background))
+		if bifrostErr != nil {
+			t.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		chunks := collectChunks(t, stream)
+		if len(chunks) == 0 {
+			t.Fatal("expected at least the error chunk")
+		}
+		return chunks[len(chunks)-1].BifrostError
+	}
+
+	err := lastError(true, true)
+	assertTruncationError(t, err)
+	run := err.ExtraFields.ProviderJob
+	if run == nil {
+		t.Fatal("the error that ends a background stream must report the run it started")
+	}
+	if run.ID != "resp_bg" || !run.Created || run.Terminal || run.PollPath != "/v1/responses/resp_bg" {
+		t.Errorf("unexpected run: %+v", run)
+	}
+	if err.ExtraFields.BilledUsage != nil {
+		t.Errorf("the partial usage is not billed; the run is: %+v", err.ExtraFields.BilledUsage)
+	}
+
+	if run := lastError(false, true).ExtraFields.ProviderJob; run != nil {
+		t.Errorf("a stream that is not a background run reports none: %+v", run)
+	}
+	if run := lastError(true, false).ExtraFields.ProviderJob; run != nil {
+		t.Errorf("without job accounting nothing would settle the run, so none is reported: %+v", run)
+	}
+}
+
 // Azure/OpenAI Responses can accept a request with HTTP 200, emit lifecycle
 // events, and then report a semantic failure in a terminal SSE event. The
 // transport status is already committed, so the shared decoder must preserve

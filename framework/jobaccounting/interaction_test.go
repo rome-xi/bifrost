@@ -301,3 +301,25 @@ func TestInteractionSettlerBackoffStretchesWithTheRun(t *testing.T) {
 	assert.Equal(t, 5*time.Minute, s.Backoff(30, time.Minute))
 	assert.Equal(t, 10*time.Minute, s.Backoff(60, time.Minute))
 }
+
+// An OpenAI background response is a stored run like a Gemini interaction: created queued, read until
+// it ends, and billed once from the final read's usage.
+func TestInteractionSettler_SettlesOpenAIBackgroundRuns(t *testing.T) {
+	s := NewInteractionSettler(nil)
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex, schemas.OpenAI} {
+		assert.True(t, s.SupportsProvider(provider), string(provider))
+	}
+	assert.False(t, s.SupportsProvider(schemas.Anthropic))
+
+	run := finishedRun("resp_bg", "completed", 1000, 50)
+	run.PollPath = "/v1/responses/resp_bg"
+	settlement, err := s.Settle(context.Background(), fakePricing{}, JobRequest{
+		Provider:      schemas.OpenAI,
+		ProviderJobID: run.ID,
+		FallbackModel: deepResearch,
+		Payload:       InteractionPayload{Run: run, Model: deepResearch},
+	})
+	require.NoError(t, err)
+	assert.True(t, settlement.Priced)
+	assert.InDelta(t, runCost(1000, 50), settlement.Cost, 1e-12)
+}

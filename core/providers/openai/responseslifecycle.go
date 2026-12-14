@@ -61,6 +61,65 @@ func buildResponsesInputItemsQuery(req *schemas.BifrostResponsesInputItemsReques
 	return v.Encode()
 }
 
+func backgroundRun(resp *schemas.BifrostResponsesResponse, created bool) *schemas.BifrostPassthroughJob {
+	if resp == nil || resp.ID == nil || *resp.ID == "" || resp.Background == nil || !*resp.Background {
+		return nil
+	}
+	status := ""
+	if resp.Status != nil {
+		status = *resp.Status
+	}
+	run := &schemas.BifrostPassthroughJob{
+		ID:       *resp.ID,
+		Status:   status,
+		Terminal: status != "queued" && status != "in_progress",
+		Created:  created,
+		PollPath: "/v1/responses/" + *resp.ID,
+	}
+	if resp.Usage != nil {
+		run.Usage = &schemas.BifrostPassthroughUsage{
+			LLMUsage:     resp.Usage.ToBifrostLLMUsage(),
+			ServiceTier:  resp.ServiceTier,
+			Speed:        resp.Speed,
+			InferenceGeo: resp.InferenceGeo,
+		}
+	}
+	return run
+}
+
+func settlesInteractionRuns(ctx *schemas.BifrostContext) bool {
+	on, _ := ctx.Value(schemas.BifrostContextKeyJobAccounting).(bool)
+	return on
+}
+
+func reportBackgroundCreate(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) {
+	run := backgroundRun(resp, true)
+	if run == nil || run.Terminal {
+		return
+	}
+	resp.ProviderJob = run
+	if settlesInteractionRuns(ctx) {
+		resp.Usage = nil
+	}
+}
+
+func backgroundStreamReporter(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) func(*schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+	if request == nil || request.Params == nil || request.Params.Background == nil || !*request.Params.Background || !settlesInteractionRuns(ctx) {
+		return nil
+	}
+	reported := false
+	return func(chunk *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+		if reported || chunk.Response == nil {
+			return chunk
+		}
+		if run := backgroundRun(chunk.Response, true); run != nil && !run.Terminal {
+			ctx.SetValue(schemas.BifrostContextKeyStreamProviderJob, run)
+			reported = true
+		}
+		return chunk
+	}
+}
+
 // executeResponsesLifecycleUnary performs a unary HTTP call for Responses lifecycle endpoints.
 func (provider *OpenAIProvider) executeResponsesLifecycleUnary(
 	ctx *schemas.BifrostContext,
@@ -182,10 +241,15 @@ func (provider *OpenAIProvider) ResponsesRetrieve(ctx *schemas.BifrostContext, k
 	if rawQuery := buildResponsesRetrieveQuery(req); rawQuery != "" {
 		fullURL = fullURL + "?" + rawQuery
 	}
-	return HandleOpenAIResponsesRetrieveRequest(ctx, provider.client, fullURL, BearerAuthHeader(key), provider.networkConfig.ExtraHeaders,
+	response, bifrostErr := HandleOpenAIResponsesRetrieveRequest(ctx, provider.client, fullURL, BearerAuthHeader(key), provider.networkConfig.ExtraHeaders,
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		provider.GetProviderKey(), nil, provider.logger)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	response.ProviderJob = backgroundRun(response, false)
+	return response, nil
 }
 
 // HandleOpenAIResponsesRetrieveRequest fetches a stored response with GET fullURL, which
@@ -526,6 +590,7 @@ func (provider *OpenAIProvider) ResponsesCancel(ctx *schemas.BifrostContext, key
 	if sendBackRawResponse {
 		response.ExtraFields.RawResponse = rawResponse
 	}
+	response.ProviderJob = backgroundRun(response, false)
 	return response, nil
 }
 

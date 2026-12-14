@@ -13,8 +13,8 @@ import (
 )
 
 // ProviderJobKindInteraction is a run the provider stores and reports on every read: a Gemini
-// Interaction (a Deep Research agent run, or a model run with store=true) reached through
-// /genai_passthrough.
+// Interaction (a Deep Research agent run, or a model run with store=true), or an OpenAI background
+// response.
 //
 // Every read of a finished interaction, whether a GET poll, a stream resumed with last_event_id or
 // a cancel, repeats the run's full usage. Billing any of those reads would bill the run again, so
@@ -43,10 +43,12 @@ var interactionLogNamespace = uuid.MustParse("d5b31050-4fb6-4fae-a9a6-63694e4970
 
 func init() { RegisterLogNamespace(ProviderJobKindInteraction, interactionLogNamespace) }
 
-// interactionProviders serve the Interactions API through passthrough.
+// interactionProviders store runs this kind settles: Gemini and Vertex Interactions, and OpenAI
+// background responses.
 var interactionProviders = map[schemas.ModelProvider]struct{}{
 	schemas.Gemini: {},
 	schemas.Vertex: {},
+	schemas.OpenAI: {},
 }
 
 // InteractionPoller reads a stored interaction again with the key that created it. A non-2xx

@@ -10,7 +10,9 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### Upcoming
 
-- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Deprecated `bifrost.governance.routingRules` and `bifrost.governance.complexityAnalyzerConfig` (`governance.routing_rules`, `governance.complexity_analyzer_config`): routing rules and the Complexity Router are replaced by model routers (`bifrost.modelRouters`, `model_routers`). The chart still accepts and renders both keys, so `helm upgrade` does not fail, and the gateway ignores them with a warning. Rules an earlier release saved in the config store become model routers when the gateway starts. To move the rules in a values file, run `npx @maximhq/bifrost-migration-cli routers --values <values.yaml> --config-db <config store>`.
+- `bifrost.modelRouters[]` (`model_routers`) now matches config.json: `mode` (`classifier`, the default, or `conditional`), target `provider_key_name` and `ttft_timeout_ms`, target `tier` for classifier routers only, and routing `chain` and `empty_target`. `keywords` takes only `simple_keywords`, `medium_keywords` and `complex_keywords`, and `tier_boundaries` is no longer accepted.
+- Added `model_router_id` and `model_router_name` to the fields `bifrost.client.objectStorageTags` (`client.object_storage_tags`) can tag log objects with.
 
 ### 2.1.53
 
